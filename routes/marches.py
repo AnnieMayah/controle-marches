@@ -8,7 +8,7 @@ from collections import defaultdict
 from models import Controle
 from services import detecter_anomalies, calculer_score_risque
 from routes.prmp import infos_prmp
-from routes.objets import infos_objet
+from routes.objets import infos_objet, resoudre_objet
 from anomalies_detaillees import detecter_detaille
 from securite import peut_voir_entite
 import champs_marche
@@ -70,6 +70,13 @@ def creer_marche():
         return jsonify({"erreur": erreur}), 400
     if Marche.query.filter_by(reference=data["reference"]).first():
         return jsonify({"erreur": "Un marché avec cette référence existe déjà."}), 409
+
+    # Objet existant, ou nouvel objet (avec son compte) créé à la volée
+    erreur = resoudre_objet(data)
+    if erreur:
+        db.session.rollback()
+        return jsonify({"erreur": erreur}), 400
+
     marche = Marche(
         reference=data["reference"], objet=data["objet"], id_entite=data["id_entite"],
         id_prmp=data.get("id_prmp"), id_objet=data.get("id_objet"), id_nature=data["id_nature"],
@@ -79,7 +86,7 @@ def creer_marche():
     )
     champs_marche.appliquer(marche, data)
     db.session.add(marche)
-    db.session.commit()
+    db.session.commit()  # valide aussi le nouvel objet créé par resoudre_objet
     return jsonify(_marche_en_dict(marche)), 201
 
 
@@ -93,6 +100,13 @@ def modifier_marche(id_marche):
     autre = Marche.query.filter_by(reference=data.get("reference", marche.reference)).first()
     if autre and autre.id != marche.id:
         return jsonify({"erreur": "Un marché avec cette référence existe déjà."}), 409
+
+    # Objet existant, ou nouvel objet (avec son compte) créé à la volée
+    erreur = resoudre_objet(data)
+    if erreur:
+        db.session.rollback()
+        return jsonify({"erreur": erreur}), 400
+
     for champ in ["reference", "objet", "id_entite", "id_prmp", "id_objet", "id_nature", "id_mode_passation",
                   "montant", "titulaire", "annee_exercice", "hors_ppm", "marche_regularisation"]:
         if champ in data:
