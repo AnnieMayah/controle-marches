@@ -9,6 +9,7 @@ Répartition des champs :
 Un marché est « renseigné » quand la référence, la nature, le mode de passation, le montant et l'année sont remplis.
 """
 from flask import Blueprint, request, jsonify, g
+from sqlalchemy import func
 from extensions import db
 from models import Marche, Entite, ObjetMarche
 from collections import defaultdict
@@ -24,7 +25,7 @@ marches_bp = Blueprint("marches", __name__)
 # champs réservés au CV (en plus de ceux gérés par champs_marche : n° de saisie, dates, montants min/max, …)
 CHAMPS_CV = ["reference", "id_prmp", "id_nature", "id_mode_passation", "montant", "titulaire",
              "annee_exercice", "hors_ppm", "marche_regularisation"]
-CHAMPS_CC = ("objet", "id_objet", "id_entite")
+CHAMPS_CC = ("objet", "compte", "id_objet", "id_entite")
 
 
 def _role(u):
@@ -59,13 +60,25 @@ def _refus_gestion(message):
     return jsonify({"erreur": message}), 403
 
 
-def _objet_choisi(data):
-    """(id_objet, libellé) du catalogue d'objets choisi, ou None s'il est absent ou inconnu."""
-    try:
-        o = db.session.get(ObjetMarche, int(data.get("id_objet") or 0))
-    except (TypeError, ValueError):
-        o = None
-    return (o.id, o.libelle) if o else None
+def _objet_saisi(data):
+    """Le CC saisit l'objet et le compte. Retourne (ObjetMarche, None) ou (None, réponse d'erreur).
+    L'objet est repris du catalogue s'il existe déjà (même texte), sinon il y est ajouté avec son compte."""
+    libelle = " ".join(str(data.get("objet") or "").split())
+    compte = str(data.get("compte") or "").strip()
+    if not libelle:
+        return None, (jsonify({"erreur": "Saisis l'objet du marché."}), 400)
+    if not compte:
+        return None, (jsonify({"erreur": "Saisis le compte."}), 400)
+    if len(compte) > 10:
+        return None, (jsonify({"erreur": "Le compte ne doit pas dépasser 10 caractères."}), 400)
+    objet = ObjetMarche.query.filter(func.lower(ObjetMarche.libelle) == libelle.lower()).first()
+    if objet is None:
+        objet = ObjetMarche(compte=compte, libelle=libelle)
+        db.session.add(objet)
+        db.session.flush()
+    elif objet.compte != compte:
+        return None, (jsonify({"erreur": f"Cet objet existe déjà avec le compte {objet.compte}. Utilise ce compte."}), 409)
+    return objet, None
 
 
 @marches_bp.route("", methods=["GET"])
@@ -124,16 +137,16 @@ def obtenir_marche(id_marche):
 @marches_bp.route("", methods=["POST"])
 @connexion_requise
 def creer_marche():
-    """Création par le CC : seulement l'entité et l'objet (le compte découle de l'objet)."""
+    """Création par le CC : seulement l'entité, l'objet et le compte (saisis librement)."""
     if _role(g.utilisateur) in ("CHEF_SERVICE", "CV"):
         return _refus_gestion("Accès refusé : seul le CC / administrateur peut créer un marché.")
     data = request.get_json() or {}
     if not data.get("id_entite") or db.session.get(Entite, int(data["id_entite"])) is None:
         return jsonify({"erreur": "Choisis l'entité du marché."}), 400
-    choix = _objet_choisi(data)
-    if choix is None:
-        return jsonify({"erreur": "Choisis l'objet du marché."}), 400
-    marche = Marche(objet=choix[1], id_objet=choix[0], id_entite=int(data["id_entite"]),
+    objet, refus = _objet_saisi(data)
+    if refus:
+        return refus
+    marche = Marche(objet=objet.libelle, id_objet=objet.id, id_entite=int(data["id_entite"]),
                     statut_controle="A_CONTROLER")  # un nouveau marché commence toujours « À contrôler »
     db.session.add(marche)
     db.session.commit()
@@ -175,11 +188,11 @@ def _appliquer_infos(marche, data):
 
 def _modifier_par_cc(marche, data):
     """Le CC ne modifie que l'objet (donc le compte) et l'entité ; les autres informations sont celles du CV."""
-    if data.get("id_objet"):
-        choix = _objet_choisi(data)
-        if choix is None:
-            return jsonify({"erreur": "Objet inconnu."}), 400
-        marche.id_objet, marche.objet = choix
+    if data.get("objet") or data.get("compte"):
+        objet, refus = _objet_saisi(data)
+        if refus:
+            return refus
+        marche.id_objet, marche.objet = objet.id, objet.libelle
     if data.get("id_entite"):
         if db.session.get(Entite, int(data["id_entite"])) is None:
             return jsonify({"erreur": "Entité inconnue."}), 400
